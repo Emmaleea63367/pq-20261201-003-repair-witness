@@ -1,11 +1,12 @@
 import { canonical, code, ensure, integer, required, shape } from '../core/input.js';
-import { checksum } from '../core/proof.js';
+import { checkStamp, checksum } from '../core/proof.js';
 import { requireZone } from '../core/roles.js';
 import { getStation, latestObservation, publicTrust, stationTrust } from '../terminal/profiles.js';
 import { verifyObservation } from '../terminal/evidence.js';
 import { reservation, occupied } from '../dispatch/reservations.js';
 import { checkPermit } from '../dispatch/permit.js';
 import { verifyReceipt } from '../dispatch/receipts.js';
+import { fieldVerificationDomain } from './field-verification.js';
 import { verifyJournal } from './journal.js';
 
 export function stationReport(store,person,at,input) {
@@ -41,20 +42,36 @@ export function cases(store,person,at,input) {
   return {items,next:rows.length>limit?items.at(-1).id:null};
 }
 
-export function traceReservation(store,person,_at,input) {
+export function traceReservation(store,person,at,input) {
   shape(input,['reservation']);
   const row=reservation(store,input.reservation);
   const station=getStation(store,row.station);
   requireZone(person,station.zone);
   const permit=store.get(
-    'SELECT digest,issued_at,revoked_at,revocation_reason FROM permits WHERE reservation=?',row.id,
+    'SELECT digest,issued_at,revoked_at,revocation_reason,signed FROM permits WHERE reservation=?',row.id,
   );
   const receipt=store.get(
     'SELECT station_counter,outcome,digest,occurred_at,received_at,reviewed_at,review_reason FROM receipts WHERE reservation=?',
     row.id,
   );
   const current=latestObservation(store,station.id);
-  return {reservation:row,permit:permit??null,receipt:receipt??null,currentCounter:current?.counter??null};
+  const trust=stationTrust(store,station,at);
+  const permitBody=permit?checkPermit(store.identity.public,JSON.parse(permit.signed)):null;
+  return {
+    reservation:row,
+    permit:permit?{
+      digest:permit.digest,issued_at:permit.issued_at,revoked_at:permit.revoked_at,
+      revocation_reason:permit.revocation_reason,
+      admission:permitBody.admission,admissionDigest:permitBody.admissionDigest,
+    }:null,
+    receipt:receipt??null,
+    currentCounter:current?.counter??null,
+    admissionRequired:trust.admission.required,
+    currentAdmission:trust.admission.verification?{
+      id:trust.admission.verification.id,counter:trust.admission.verification.counter,
+      boot:trust.admission.verification.boot,validUntil:trust.admission.verification.validUntil,
+    }:null,
+  };
 }
 
 function observationCheck(store,row) {
@@ -65,6 +82,32 @@ function observationCheck(store,row) {
     evidence.image===row.image&&evidence.sensedAt===row.sensed_at&&row.received_at>=row.sensed_at&&
     canonical(evidence.features)===row.features&&row.digest===checksum(signed),
   'INTEGRITY','观测索引与签名事实不符');
+}
+
+function fieldVerificationCheck(store,row) {
+  const station=getStation(store,row.station);
+  const signed=JSON.parse(row.signed);
+  const body=checkStamp(fieldVerificationDomain,signed,store.identity.public);
+  const observation=required(
+    store.get('SELECT digest,boot,image,features FROM observations WHERE station=? AND counter=?',
+      row.station,row.counter),
+    '核验绑定的观测',
+  );
+  ensure(body.id===row.id&&body.station===row.station&&body.isolation===row.isolation&&
+    body.counter===row.counter&&body.boot===row.boot&&body.observation===row.observation_digest&&
+    row.observation_digest===observation.digest&&body.boot===observation.boot&&
+    body.image===observation.image&&row.digest===checksum(signed)&&
+    canonical([...body.features].sort())===row.features,
+  'INTEGRITY','现场核验单与观测或索引不符');
+  const isolation=required(store.get('SELECT * FROM isolations WHERE id=?',row.isolation),'核验绑定的隔离单');
+  ensure(isolation.station===row.station&&body.counter>isolation.marker&&
+    body.issued>=isolation.opened_at,'INTEGRITY','现场核验不属于本次隔离后的新事实');
+  const parties=store.all('SELECT organization FROM maintenance_notes WHERE isolation=?',row.isolation)
+    .map(entry=>entry.organization);
+  ensure(parties.length>0&&!parties.includes(body.organization),'INTEGRITY','核验组织未独立于维修组织');
+  const inspector=required(store.get('SELECT * FROM operators WHERE id=?',body.inspector),'核验人');
+  ensure(inspector.role==='inspector'&&inspector.organization===body.organization&&
+    (inspector.zone===null||inspector.zone===station.zone),'INTEGRITY','核验人资格不符');
 }
 
 function reservationCheck(store,row) {
@@ -83,6 +126,21 @@ function reservationCheck(store,row) {
     p.revision===row.profile_revision&&p.observation===source.digest&&p.quantity===work.quantity&&p.quantity===row.units&&
     p.product===work.product&&p.zone===work.zone&&p.purpose===work.purpose,
   'INTEGRITY','许可未对应原始工单和站点证据');
+  if (p.admission) {
+    const verification=required(
+      store.get('SELECT * FROM field_verifications WHERE id=?',p.admission),'许可绑定的现场核验');
+    // 同一启动代下普通观测刷新会产生更大序号的新观测，许可绑定刷新后的观测、准入仍指向核验时观测，
+    // 因此这里只核验“签发时”启动代与配置相容、摘要索引正确；当前适用性由 permit-status/stationTrust 负责。
+    ensure(verification.station===row.station&&verification.digest===p.admissionDigest&&
+      verification.boot===p.boot&&verification.profile_revision===p.revision,
+    'INTEGRITY','许可绑定的现场核验与终端证据不符');
+  } else {
+    // 隔离开始之前签发的是维修前旧许可，其凭单事实保持有效；恢复期（隔离后）许可必须绑定现场准入。
+    const firstIsolation=store.get('SELECT opened_at FROM isolations WHERE station=? ORDER BY opened_at ASC LIMIT 1',
+      row.station);
+    ensure(!firstIsolation||permit.issued_at<firstIsolation.opened_at,
+      'INTEGRITY','隔离后恢复期许可缺少现场核验准入');
+  }
   if (!receipt) {
     ensure(['dispatched','review'].includes(row.state),'INTEGRITY','结果状态缺少独立回执');
     return;
@@ -111,6 +169,8 @@ export function inspect(store,person,at,input) {
   const audits=[
     {name:'observations',rows:store.all('SELECT * FROM observations ORDER BY station,counter LIMIT ?',limit+1),
       check:observationCheck,id:row=>row.station+'/'+row.counter},
+    {name:'fieldVerifications',rows:store.all('SELECT * FROM field_verifications ORDER BY station,id LIMIT ?',limit+1),
+      check:fieldVerificationCheck,id:row=>row.station+'/'+row.id},
     {name:'reservations',rows:store.all('SELECT * FROM reservations ORDER BY id LIMIT ?',limit+1),
       check:reservationCheck,id:row=>row.id},
   ];

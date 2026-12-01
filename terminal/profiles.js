@@ -2,6 +2,7 @@ import { code, digest, ensure, integer, required, shape, uniqueCodes } from '../
 import { canonical } from '../core/input.js';
 import { requireZone } from '../core/roles.js';
 import { event } from '../assurance/journal.js';
+import { admissionFor } from '../assurance/field-verification.js';
 
 export function activeProfile(store,id,at) {
   return required(store.get(
@@ -61,15 +62,23 @@ export function stationTrust(store,station,at) {
   if (observation && at-observation.sensed_at>=profile.max_age) reasons.push('observation-expired');
   if (observation && observation.image!==profile.image) reasons.push('image-mismatch');
   if (observation && !featureMatch(observation,profile)) reasons.push('feature-mismatch');
-  return {trusted:reasons.length===0,reasons,profile,observation,isolation};
+  const base={trusted:reasons.length===0,reasons,profile,observation,isolation};
+  const admission=admissionFor(store,station,at,base);
+  if (admission.required&&!admission.verification) reasons.push(...admission.reasons);
+  return {...base,admission,trusted:reasons.length===0};
 }
 
 export function publicTrust(station,value) {
-  const {trusted,reasons,profile,observation,isolation}=value;
+  const {trusted,reasons,profile,observation,isolation,admission}=value;
   return {
     id:station.id,zone:station.zone,capacity:station.capacity,trusted,reasons,
     profile:profile.id,profileRevision:profile.revision,
     counter:observation?.counter??null,sensedAt:observation?.sensed_at??null,
     boot:observation?.boot??null,isolation:isolation?.id??null,
+    admissionRequired:admission.required,
+    admission:admission.verification?{
+      id:admission.verification.id,counter:admission.verification.counter,boot:admission.verification.boot,
+      validUntil:admission.verification.validUntil,
+    }:null,
   };
 }

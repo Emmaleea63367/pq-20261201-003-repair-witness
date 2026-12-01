@@ -24,6 +24,14 @@ export function permitStatus(store,person,at,input) {
     if (!within(at,payload.issued,payload.expires)) reasons.push('outside-permit-window');
     if (payload.revision!==trust.profile.revision) reasons.push('profile-changed');
     if (trust.observation?.boot!==payload.boot) reasons.push('boot-changed');
+    if (payload.admission) {
+      const bound=trust.admission.verification;
+      if (!bound||bound.id!==payload.admission||bound.digest!==payload.admissionDigest) {
+        reasons.push(...trust.admission.reasons.length?trust.admission.reasons:['admission-no-longer-applicable']);
+      }
+    } else if (trust.admission.required) {
+      reasons.push('requires-field-verification');
+    }
   }
   if (row.state!=='dispatched') reasons.push('not-dispatched');
   if (!trust.trusted) reasons.push(...trust.reasons);
@@ -34,9 +42,18 @@ export function permitStatus(store,person,at,input) {
     if (confirm.disabled_at!==null) reasons.push('reviewer-disabled');
   } else reasons.push('requires-inspection');
   const receipt=store.get('SELECT outcome,reviewed_at FROM receipts WHERE reservation=?',row.id);
+  const awaitingResult=!receipt&&['dispatched','review'].includes(row.state);
   return {
     id:row.id,state:row.state,eligible:reasons.length===0,reasons:[...new Set(reasons)],
-    permit:permit?{digest:permit.digest,issuedAt:permit.issued_at,expires:payload.expires,counter:payload.counter}:null,
+    awaitingResult,
+    permit:permit?{
+      digest:permit.digest,issuedAt:permit.issued_at,expires:payload.expires,counter:payload.counter,
+      admission:payload.admission,admissionDigest:payload.admissionDigest,
+    }:null,
+    admission:trust.admission.verification?{
+      id:trust.admission.verification.id,counter:trust.admission.verification.counter,
+      boot:trust.admission.verification.boot,validUntil:trust.admission.verification.validUntil,
+    }:null,
     resolution:receipt?{outcome:receipt.outcome,reviewedAt:receipt.reviewed_at}:null,
   };
 }

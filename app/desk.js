@@ -1,9 +1,10 @@
 import { canonical, code, ensure,shape } from '../core/input.js';
 import { checksum } from '../core/proof.js';
 import { Store } from '../core/store.js';
-import { actor,addOperator,disableOperator } from '../core/roles.js';
-import { audit,checkpoint } from '../assurance/journal.js';
+import { actor,addOperator,disableOperator,requireZone } from '../core/roles.js';
+import { audit,checkpoint,event } from '../assurance/journal.js';
 import { installProfile } from '../terminal/profiles.js';
+import { getStation } from '../terminal/profiles.js';
 import { enrollStation,registerObservation } from '../terminal/evidence.js';
 import { openOrder,confirmOrder } from '../dispatch/orders.js';
 import { allocationOptions,reserve,cancelHeld } from '../dispatch/reservations.js';
@@ -12,6 +13,9 @@ import { recordReceipt,reconcileReceipt } from '../dispatch/receipts.js';
 import { closeOrder,runAtTerminal,sweep } from '../dispatch/lifecycle.js';
 import { clearIsolation,isolate,refreshAfterObservation,refreshAfterProfile,retireStation } from '../assurance/isolation.js';
 import { cases,inspect,stationReport,traceReservation } from '../assurance/inspection.js';
+import {
+  issueFieldVerification,recordMaintenanceNote,verificationPage,verifyFieldVerification,
+} from '../assurance/field-verification.js';
 
 import { importInfo,importObservations,importPage } from '../terminal/imports.js';
 import { stationAssignments,workQueue,zoneCapacity } from '../dispatch/queue.js';
@@ -59,6 +63,14 @@ const cmds=Object.freeze(Object.assign(Object.create(null),{
   'isolate':mutate(['security'],isolate),
   'isolation-readiness':inquire(all,isolationReadiness),
   'isolation-page':inquire(all,isolationPage),
+  'maintenance-note':mutate(['maintainer'],recordMaintenanceNote),
+  'field-verification':mutate(['inspector'],issueFieldVerification),
+  'field-verification-page':inquire(all,verificationPage),
+  'verify-field-verification':inquire(all,(db,person,at,input)=>{
+    const {body}=verifyFieldVerification(db,input.signed);
+    requireZone(person,body.zone);
+    return body;
+  }),
   'clear-isolation':mutate(['security'],clearIsolation),
   'open-order':mutate(['dispatcher'],openOrder),
   'confirm-order':mutate(['inspector'],confirmOrder),
@@ -140,8 +152,24 @@ export class Desk {
 
   terminal(operator,terminal,input) {
     return this.db.transaction(false,()=>{
-      const person=actor(this.db,operator,['dispatcher']);
+      const person=actor(this.db,operator,['dispatcher','inspector']);
+      if (input.action==='accept-admission') return this.#admitTerminal(person,terminal,input);
+      ensure(person.role==='dispatcher','DENIED','终端办理仅调度角色可执行');
       return runAtTerminal(this.db,person,this.db.at(),terminal,input);
     });
+  }
+
+  #admitTerminal(person,terminal,input) {
+    shape(input,['action','verification']);
+    const {body,stored}=verifyFieldVerification(this.db,input.verification);
+    requireZone(person,body.zone);
+    ensure(person.role==='inspector','DENIED','准入送达须由检查角色执行');
+    const station=getStation(this.db,body.station);
+    ensure(terminal.identity.station===station.id&&terminal.identity.public===station.public,
+      'DENIED','模拟终端与登记身份不同');
+    const at=this.db.at();
+    const accepted=terminal.acceptAdmission(input.verification,at);
+    event(this.db,person,at,'admit-terminal',body.id,{station:station.id,counter:body.counter,...accepted});
+    return accepted;
   }
 }

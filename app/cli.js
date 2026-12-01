@@ -10,7 +10,7 @@ import { verifySlice } from '../assurance/audit-slice.js';
 
 import { inspectTransferredResults,verifyTerminalArtifact } from '../dispatch/terminal-document.js';
 
-const top=['init-desk','init-terminal','observe-terminal','terminal-history','run-terminal','verify-completion','verify-audit-slice','verify-terminal-artifact','verify-results','desk','help'];
+const top=['init-desk','init-terminal','observe-terminal','terminal-history','terminal-admissions','run-terminal','verify-completion','verify-audit-slice','verify-terminal-artifact','verify-results','desk','help'];
 const options=Object.fromEntries(
   ['root','terminal','actor','input','output','operation'].map(key=>[key,{type:'string'}]),
 );
@@ -44,10 +44,12 @@ function execute(positionals,values) {
   const root=requireArg(values,'root');
   if (verb==='init-desk') return Desk.create(root,body);
   if (verb==='init-terminal') return Terminal.create(root,body);
-  if (verb==='observe-terminal'||verb==='terminal-history') {
+  if (verb==='observe-terminal'||verb==='terminal-history'||verb==='terminal-admissions') {
     const terminal=new Terminal(root);
     try {
-      return verb==='terminal-history'?terminal.history(body):terminal.observe(currentSecond(),body);
+      if (verb==='observe-terminal') return terminal.observe(currentSecond(),body);
+      if (verb==='terminal-admissions') return terminal.admissions(body);
+      return terminal.history(body);
     } finally {
       terminal.close();
     }

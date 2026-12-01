@@ -1,8 +1,8 @@
 import { choice, code, ensure, required, shape } from './input.js';
 import { event } from '../assurance/journal.js';
 
-export const roles=['security','dispatcher','inspector','auditor'];
-const regional=['dispatcher','inspector'];
+export const roles=['security','dispatcher','inspector','auditor','maintainer'];
+const regional=['dispatcher','inspector','maintainer'];
 
 export function actor(store,id,allowed=roles) {
   const record=required(store.get('SELECT * FROM operators WHERE id=?',code(id,'经办人')),'经办人');

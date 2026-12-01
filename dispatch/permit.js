@@ -12,11 +12,20 @@ export function checkPermit(publicKey,signed) {
   shape(signed,['payload','signature']);
   const p=checkStamp(permitDomain,signed,publicKey);
   shape(p,['desk','reservation','work','station','zone','boot','counter','profile','revision','observation',
-    'product','quantity','purpose','issued','expires']);
+    'product','quantity','purpose','issued','expires'],['admission','admissionDigest']);
   for (const key of ['desk','reservation','work','station','zone','boot','profile']) code(p[key],key);
   integer(p.counter,'取证序号',1);
   integer(p.revision,'配置版次',1);
   digest(p.observation,'终端证据');
+  if (p.admission!==null&&p.admission!==undefined) {
+    code(p.admission,'现场核验号');
+    digest(p.admissionDigest,'现场核验摘要');
+  } else {
+    ensure(p.admission===undefined||p.admission===null,'INPUT','现场核验号格式错误');
+    ensure(p.admissionDigest===undefined||p.admissionDigest===null,'INPUT','现场核验摘要格式错误');
+    p.admission=null;
+    p.admissionDigest=null;
+  }
   choice(p.product,['diesel-demo','gasoline-demo','blend-demo'],'模拟品类');
   choice(p.purpose,['regular','reserve','exercise'],'演练用途');
   integer(p.quantity,'数量',1,10_000);
@@ -46,21 +55,39 @@ export function issuePermit(store,actor,at,input) {
   requireZone(actor,station.zone);
   const work=availableOrder(store,row.order_id,at);
   ensure(row.state==='held'&&at<row.expires,'STATE','预约已下发或超时');
-  const observation=matchingTrust(store,row,station,at);
+  const trust=stationTrust(store,station,at);
+  ensure(trust.trusted,'TRUST','站点尚无可用合规证据或现场准入');
+  ensure(trust.profile.id===row.profile&&trust.profile.revision===row.profile_revision,
+    'TRUST','当前生效配置或站点证据改变');
+  const saved=required(store.get('SELECT * FROM observations WHERE station=? AND counter=?',
+    station.id,row.counter),'已分配的终端证据');
+  ensure(trust.observation.boot===saved.boot&&trust.observation.image===saved.image,
+    'TRUST','已分配终端证据与当前状态不相容');
+  const observation=saved;
   const profile=profileRevision(store,row.profile,row.profile_revision);
-  const until=Math.min(row.expires,work.due,observation.sensed_at+profile.max_age);
+  // 进入过隔离的站点，恢复期许可必须绑定一份仍适用的独立现场核验准入。
+  if (trust.admission.required) {
+    ensure(trust.admission.verification,'TRUST','恢复期签发需要仍适用的现场核验准入：'+trust.admission.reasons.join(','));
+  }
+  const admission=trust.admission.verification;
+  const until=Math.min(row.expires,work.due,observation.sensed_at+profile.max_age,
+    admission?admission.validUntil:Number.MAX_SAFE_INTEGER);
   ensure(until>at,'TIME','许可没有可用期间');
   const permit=stamp(permitDomain,{
     desk:store.identity.name,
     reservation:row.id,work:work.id,station:station.id,zone:station.zone,
     boot:observation.boot,counter:row.counter,profile:row.profile,revision:row.profile_revision,
     observation:observation.digest,product:work.product,quantity:work.quantity,purpose:work.purpose,
+    admission:admission?admission.id:null,
+    admissionDigest:admission?admission.digest:null,
     issued:at,expires:until,
   },store.keys.signing);
   store.change('INSERT INTO permits(reservation,digest,signed,issued_at) VALUES(?,?,?,?)',
     row.id,checksum(permit),canonical(permit),at);
   transition(store,actor,at,row,'dispatched','permit-issued');
-  event(store,actor,at,'issue-permit',row.id,{station:station.id,digest:checksum(permit),until});
+  event(store,actor,at,'issue-permit',row.id,{
+    station:station.id,digest:checksum(permit),until,admission:admission?admission.id:null,
+  });
   return permit;
 }
 

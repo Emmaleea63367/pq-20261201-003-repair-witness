@@ -26,9 +26,12 @@ export function explainReconciliation(store,actor,at,input) {
     if (permit) result=receipt?.outcome??'unknown';
     const held=row.state==='held'&&at<row.expires;
     const followUp=row.state==='review'||row.state==='observed'||(row.state==='dispatched'&&row.expires<=at);
+    const awaitingResult=!receipt&&['dispatched','review','observed'].includes(row.state);
     return {
-      reservation:row.id,station:row.station,state:row.state,result,held,followUp,
+      reservation:row.id,station:row.station,state:row.state,result,held,followUp,awaitingResult,
       issuedAt:permit?.issued??null,expires:row.expires,revokedAt:row.revoked_at??null,
+      // 依据旧许可（维修前）还是某次经独立核验的现场准入（恢复期）办理，凭单事实可溯且不可改写。
+      basis:permit?(permit.admission?{kind:'verified-admission',verification:permit.admission}:{kind:'pre-maintenance-permit'}):null,
       occurredAt:receipt?.occurredAt??null,receivedAt:row.received_at??null,
       reviewedAt:row.reviewed_at??null,review:row.review_reason??null,reviewedBy:row.reviewed_by??null,
     };

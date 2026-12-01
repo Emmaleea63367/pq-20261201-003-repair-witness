@@ -1,4 +1,4 @@
-export const sourceFormat=1;
+export const sourceFormat=2;
 
 export const tables=`
 CREATE TABLE installation (
@@ -12,7 +12,7 @@ CREATE TABLE installation (
 CREATE TABLE operators (
   id TEXT PRIMARY KEY,
   organization TEXT NOT NULL,
-  role TEXT NOT NULL CHECK(role IN ('security','dispatcher','inspector','auditor')),
+  role TEXT NOT NULL CHECK(role IN ('security','dispatcher','inspector','auditor','maintainer')),
   zone TEXT,
   disabled_at INTEGER
 ) STRICT;
@@ -72,10 +72,44 @@ CREATE TABLE isolations (
   opened_at INTEGER NOT NULL,
   cleared_at INTEGER,
   cleared_counter INTEGER,
+  cleared_verification TEXT,
   reviewed_by TEXT REFERENCES operators(id)
 ) STRICT;
 
 CREATE UNIQUE INDEX isolation_active ON isolations(station) WHERE cleared_at IS NULL;
+
+CREATE TABLE maintenance_notes (
+  id TEXT PRIMARY KEY,
+  isolation TEXT NOT NULL REFERENCES isolations(id),
+  station TEXT NOT NULL REFERENCES stations(id),
+  maintainer TEXT NOT NULL REFERENCES operators(id),
+  organization TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  recorded_at INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE field_verifications (
+  id TEXT PRIMARY KEY,
+  isolation TEXT NOT NULL REFERENCES isolations(id),
+  station TEXT NOT NULL REFERENCES stations(id),
+  counter INTEGER NOT NULL,
+  boot TEXT NOT NULL,
+  image TEXT NOT NULL,
+  features TEXT NOT NULL,
+  profile TEXT NOT NULL,
+  profile_revision INTEGER NOT NULL,
+  observation_digest TEXT NOT NULL,
+  valid_until INTEGER NOT NULL,
+  issued_at INTEGER NOT NULL,
+  inspector TEXT NOT NULL REFERENCES operators(id),
+  organization TEXT NOT NULL,
+  digest TEXT NOT NULL,
+  signed TEXT NOT NULL,
+  UNIQUE(station,counter),
+  FOREIGN KEY(station,counter) REFERENCES observations(station,counter),
+  FOREIGN KEY(profile,profile_revision) REFERENCES profiles(id,revision)
+) STRICT;
+CREATE INDEX field_verifications_station ON field_verifications(station,issued_at,id);
 
 CREATE TABLE orders (
   id TEXT PRIMARY KEY,

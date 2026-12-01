@@ -1,6 +1,7 @@
 import { boolean,code,integer,required,shape } from '../core/input.js';
 import { requireZone } from '../core/roles.js';
-import { activeProfile,featureMatch,getStation,latestObservation } from '../terminal/profiles.js';
+import { activeProfile,featureMatch,getStation,latestObservation,stationTrust } from '../terminal/profiles.js';
+import { admissionFor } from './field-verification.js';
 
 export function isolationReadiness(store,actor,at,input) {
   shape(input,['id']);
@@ -18,12 +19,29 @@ export function isolationReadiness(store,actor,at,input) {
   if (upcoming&&upcoming.sensed_at<profile.not_before) reasons.push('requires-current-profile');
   if (upcoming&&(upcoming.sensed_at>at||at-upcoming.sensed_at>=profile.max_age)) reasons.push('observation-expired');
   if (upcoming&&(upcoming.image!==profile.image||!featureMatch(upcoming,profile))) reasons.push('configuration-mismatch');
+  const notes=store.all('SELECT id,maintainer,organization FROM maintenance_notes WHERE isolation=? ORDER BY id',report.id);
+  if (!notes.length) reasons.push('requires-maintenance-note');
+  const trust=stationTrust(store,station,at);
+  const admission=admissionFor(store,station,at,trust);
+  const latestVerification=store.get(
+    'SELECT id,counter,boot,valid_until,inspector,organization FROM field_verifications WHERE isolation=? ORDER BY issued_at DESC,id DESC LIMIT 1',
+    report.id,
+  );
+  if (!latestVerification) reasons.push('requires-field-verification');
+  else if (!latestVerification||admission.verification?.id!==latestVerification.id) reasons.push(...admission.reasons);
   const pending=store.get(
     "SELECT COUNT(*) AS total FROM reservations WHERE station=? AND state='review'",station.id,
   ).total;
   return {
     id:report.id,station:station.id,openedAt:report.opened_at,clearedAt:report.cleared_at,
     marker:report.marker,counter:upcoming?.counter??null,revision:profile.revision,pending,
+    maintenanceNotes:notes.map(note=>({id:note.id,maintainer:note.maintainer,organization:note.organization})),
+    verification:latestVerification?{
+      id:latestVerification.id,counter:latestVerification.counter,boot:latestVerification.boot,
+      validUntil:latestVerification.valid_until,inspector:latestVerification.inspector,
+      organization:latestVerification.organization,
+      applicable:admission.verification?.id===latestVerification.id,
+    }:null,
     eligible:reasons.length===0,reasons,
   };
 }

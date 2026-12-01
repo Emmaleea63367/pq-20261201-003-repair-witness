@@ -2,8 +2,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { lstatSync,mkdirSync,readFileSync,writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { canonical,code,digest,ensure,integer,parseJSON,required,shape,uniqueCodes,within } from '../core/input.js';
-import { derivedPublic,checksum,keypair,publicKey,stamp } from '../core/proof.js';
+import { derivedPublic,checkStamp,checksum,keypair,publicKey,stamp } from '../core/proof.js';
 import { observationDomain } from './evidence.js';
+import { fieldVerificationDomain } from '../assurance/field-verification.js';
 import { checkPermit } from '../dispatch/permit.js';
 import { journalPage } from './activity.js';
 import { documentFor } from '../dispatch/terminal-document.js';
@@ -22,6 +23,19 @@ CREATE TABLE observations (
   counter INTEGER PRIMARY KEY,
   boot TEXT NOT NULL,
   sensed_at INTEGER NOT NULL,
+  signed TEXT NOT NULL
+) STRICT;
+CREATE TABLE admissions (
+  id TEXT PRIMARY KEY,
+  isolation TEXT NOT NULL,
+  counter INTEGER NOT NULL,
+  boot TEXT NOT NULL,
+  profile TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  observation TEXT NOT NULL,
+  valid_until INTEGER NOT NULL,
+  accepted_at INTEGER NOT NULL,
+  digest TEXT NOT NULL,
   signed TEXT NOT NULL
 ) STRICT;
 CREATE TABLE effects (
@@ -115,6 +129,91 @@ export class Terminal {
     return journalPage(this.#db,this.identity,input);
   }
 
+  #checkAdmission(signed,at) {
+    shape(signed,['payload','signature']);
+    const p=checkStamp(fieldVerificationDomain,signed,this.identity.trusted);
+    shape(p,['desk','id','isolation','station','zone','counter','boot','image','features',
+      'profile','revision','observation','inspector','organization','issued','validUntil']);
+    ensure(p.desk===this.identity.desk&&p.station===this.identity.station,'DENIED','准入属于另一调度台或终端');
+    code(p.id,'现场核验号');code(p.isolation,'隔离单');code(p.boot,'启动代');code(p.profile,'配置');
+    integer(p.counter,'核验序号',1);
+    integer(p.revision,'配置版次',1);
+    digest(p.image,'镜像摘要');digest(p.observation,'观测摘要');
+    uniqueCodes(p.features,'核验安全开关');
+    integer(p.issued,'核验时刻',1);
+    integer(p.validUntil,'核验适用截止',p.issued+1);
+    integer(at,'终端时间');
+    const source=this.#db.prepare('SELECT * FROM observations WHERE counter=?').get(p.counter);
+    ensure(source,'STALE','终端没有核验所指向的本地观测，准入不能替另一台终端作证');
+    ensure(source.boot===p.boot,'TRUST','核验启动代与本机观测不符');
+    const signedObservation=JSON.parse(source.signed);
+    const observed=signedObservation.payload;
+    ensure(observed.image===p.image&&checksum(signedObservation)===p.observation,
+      'INTEGRITY','核验配置与本机当时核过的观测不符');
+    ensure(canonical(observed.features)===canonical([...p.features].sort()),
+      'INTEGRITY','核验安全开关与本机观测不符');
+    ensure(at<=p.validUntil,'TRUST','现场核验适用期已过，需要新的独立核验');
+    const latest=this.#latest();
+    ensure(latest&&latest.boot===p.boot,'TRUST','终端已经重启，旧现场核验不适用于当前启动代');
+    return {p,source,hash:checksum(signed)};
+  }
+
+  acceptAdmission(signed,at) {
+    integer(at,'终端时间');
+    return this.#transaction(()=>{
+      const {p,hash}=this.#checkAdmission(signed,at);
+      const prior=this.#db.prepare('SELECT signed FROM admissions WHERE id=?').get(p.id);
+      if (prior) {
+        ensure(checksum(JSON.parse(prior.signed))===hash,'CONFLICT','核验号已绑定另一份准入来件');
+        return {id:p.id,replay:true};
+      }
+      ensure(!this.#db.prepare('SELECT 1 FROM admissions WHERE counter=?').get(p.counter),
+        'CONFLICT','该观测已有另一份现场核验准入');
+      this.#db.prepare('INSERT INTO admissions VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(
+        p.id,p.isolation,p.counter,p.boot,p.profile,p.revision,p.observation,p.validUntil,at,hash,canonical(signed),
+      );
+      return {id:p.id,isolation:p.isolation,counter:p.counter,boot:p.boot,validUntil:p.validUntil,replay:false};
+    });
+  }
+
+  admissions(input={}) {
+    shape(input,[],['after','limit']);
+    const after=input.after===undefined?'':code(input.after,'游标');
+    const limit=integer(input.limit??25,'数量',1,100);
+    const rows=this.#db.prepare('SELECT * FROM admissions WHERE id>? ORDER BY id LIMIT ?').all(after,limit+1);
+    const items=rows.slice(0,limit).map(row=>({
+      id:row.id,isolation:row.isolation,counter:row.counter,boot:row.boot,profile:row.profile,
+      revision:row.revision,observation:row.observation,validUntil:row.valid_until,
+      acceptedAt:row.accepted_at,digest:row.digest,
+    }));
+    return {station:this.identity.station,items,next:rows.length>limit?items.at(-1).id:null};
+  }
+
+  // 终端自行识别许可使用的准入与自身当前状态是否一致。
+  #requireApplicableAdmission(permit,at) {
+    ensure(permit.admission,'TRUST','恢复期许可缺少现场核验准入，终端拒绝执行');
+    const admission=required(
+      this.#db.prepare('SELECT * FROM admissions WHERE id=?').get(permit.admission),
+      '许可指向的现场核验准入',
+    );
+    ensure(admission.digest===permit.admissionDigest,'INTEGRITY','许可的准入摘要与终端受理记录不符');
+    ensure(at<=admission.valid_until,'TRUST','现场核验适用期已过，须等待新的独立核验');
+    const last=required(this.#latest(),'终端观测');
+    ensure(last.boot===admission.boot,'TRUST','终端已经重启，许可依据的现场核验不再适用');
+    const source=required(
+      this.#db.prepare('SELECT signed FROM observations WHERE counter=?').get(admission.counter),
+      '准入对应的本地观测',
+    );
+    const signedObservation=JSON.parse(source.signed);
+    const observed=signedObservation.payload;
+    ensure(checksum(signedObservation)===admission.observation,'INTEGRITY','准入观测与本机事实不符');
+    const recent=JSON.parse(last.signed).payload;
+    ensure(recent.image===observed.image&&
+      canonical(recent.features)===canonical(observed.features),
+      'TRUST','终端配置已改变，许可依据的现场核验不再适用');
+    return admission;
+  }
+
   result(id) {
     const row=this.#db.prepare('SELECT result FROM effects WHERE reservation=?').get(code(id,'预约'));
     return row?JSON.parse(row.result):null;
@@ -139,6 +238,7 @@ export class Terminal {
         ensure(observation&&checksum(observation)===permit.observation&&recent.boot===permit.boot&&
           recent.image===observation.payload.image&&canonical(recent.features)===canonical(observation.payload.features),
           'TRUST','终端当前环境与许可不一致');
+        if (permit.admission) this.#requireApplicableAdmission(permit,at);
         ensure(!this.#db.prepare("SELECT 1 FROM effects WHERE work=? AND outcome='produced'").get(permit.work),
           'CONFLICT','工单已在本终端生成凭单');
       }
